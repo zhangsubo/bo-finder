@@ -184,7 +184,7 @@ final class MeetingSystemAudioTap {
     }
 
     private func render(timestamp: UnsafePointer<AudioTimeStamp>, bus: UInt32, frames: UInt32) -> OSStatus {
-        guard let unit = audioUnit, let clientFormat else { return noErr }
+        guard frames > 0, let unit = audioUnit, let clientFormat else { return noErr }
         var pcm = renderBuffer
         if pcm == nil || pcm!.frameCapacity < frames {
             pcm = AVAudioPCMBuffer(pcmFormat: clientFormat, frameCapacity: frames)
@@ -337,6 +337,15 @@ final class MeetingCapture: NSObject, @unchecked Sendable, AVCaptureAudioDataOut
         }
     }
 
+#if MEETING_UNIT_TESTS
+    func prepareForTesting(directory: URL, chunkSamples: Int = 16_000) {
+        self.directory = directory
+        self.chunkSamples = chunkSamples
+        self.began = ProcessInfo.processInfo.systemUptime
+        self.accepting = true
+    }
+#endif
+
     func stop() async {
         systemTap?.stop()
         systemTap = nil
@@ -359,46 +368,242 @@ final class MeetingCapture: NSObject, @unchecked Sendable, AVCaptureAudioDataOut
         }
     }
 
-    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard accepting, CMSampleBufferDataIsReady(sampleBuffer),
-              let description = sampleBuffer.formatDescription else { return }
-        let format = AVAudioFormat(cmAudioFormatDescription: description)
-        let count = CMSampleBufferGetNumSamples(sampleBuffer)
-        guard count > 0,
-              let input = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)) else { return }
-        input.frameLength = AVAudioFrameCount(count)
-        let copied = CMSampleBufferCopyPCMDataIntoAudioBufferList(
+    /// Decodes any Linear PCM `CMSampleBuffer` (including layoutless >2ch virtual devices such as 6ch BoomAudio)
+    /// into a mono Float32 `AVAudioPCMBuffer` at the source sample rate, avoiding Apple's non-nullable
+    /// `AVAudioFormat(cmAudioFormatDescription:)` crash and `AVAudioConverter` multi-channel silent `channelMap`.
+    static func extractMonoFloatPCM(from sampleBuffer: CMSampleBuffer) -> AVAudioPCMBuffer? {
+        guard CMSampleBufferDataIsReady(sampleBuffer) else { return nil }
+        let frameCount = CMSampleBufferGetNumSamples(sampleBuffer)
+        guard frameCount > 0, frameCount <= Int(AVAudioFrameCount.max),
+              let description = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(description) else {
+            return nil
+        }
+        let asbd = asbdPtr.pointee
+        let channels = Int(asbd.mChannelsPerFrame)
+        guard asbd.mFormatID == kAudioFormatLinearPCM,
+              asbd.mSampleRate.isFinite, asbd.mSampleRate >= 8_000, asbd.mSampleRate <= 384_000,
+              channels >= 1, channels <= 64 else {
+            return nil
+        }
+
+        let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+        let isSignedInt = (asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0
+        let isBigEndian = (asbd.mFormatFlags & kAudioFormatFlagIsBigEndian) != 0
+        let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        let isAlignedHigh = (asbd.mFormatFlags & kAudioFormatFlagIsAlignedHigh) != 0
+        let bitsPerChannel = Int(asbd.mBitsPerChannel)
+
+        let supportedFormat: Bool
+        if isFloat {
+            supportedFormat = (bitsPerChannel == 32 || bitsPerChannel == 64)
+        } else if isSignedInt {
+            supportedFormat = (bitsPerChannel == 16 || bitsPerChannel == 24 || bitsPerChannel == 32)
+        } else {
+            supportedFormat = (bitsPerChannel == 8)
+        }
+        guard supportedFormat else { return nil }
+
+        var listSize = 0
+        let sizeStatus = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
             sampleBuffer,
-            at: 0,
-            frameCount: Int32(count),
-            into: input.mutableAudioBufferList
+            bufferListSizeNeededOut: &listSize,
+            bufferListOut: nil,
+            bufferListSize: 0,
+            blockBufferAllocator: kCFAllocatorDefault,
+            blockBufferMemoryAllocator: kCFAllocatorDefault,
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            blockBufferOut: nil
         )
-        guard copied == noErr else { return }
-        consumePCM(input, source: "mic")
+        guard sizeStatus == noErr, listSize >= MemoryLayout<AudioBufferList>.size else { return nil }
+
+        let rawList = UnsafeMutableRawPointer.allocate(
+            byteCount: listSize,
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        defer { rawList.deallocate() }
+        let ablPtr = rawList.bindMemory(to: AudioBufferList.self, capacity: 1)
+
+        var blockBuffer: CMBlockBuffer?
+        let fetchStatus = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: nil,
+            bufferListOut: ablPtr,
+            bufferListSize: listSize,
+            blockBufferAllocator: kCFAllocatorDefault,
+            blockBufferMemoryAllocator: kCFAllocatorDefault,
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            blockBufferOut: &blockBuffer
+        )
+        guard fetchStatus == noErr else { return nil }
+
+        guard let monoFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: asbd.mSampleRate,
+            channels: 1,
+            interleaved: false
+        ),
+        let mono = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: AVAudioFrameCount(frameCount)),
+        let dst = mono.floatChannelData?[0] else {
+            return nil
+        }
+
+        let decoded: Bool = withExtendedLifetime(blockBuffer) {
+            let buffers = UnsafeMutableAudioBufferListPointer(ablPtr)
+            let bufferCount = buffers.count
+            guard bufferCount > 0 else { return false }
+
+            let gain: Float
+            if channels == 1 {
+                gain = 1.0
+            } else if channels == 2 {
+                gain = 0.5
+            } else {
+                gain = 1.0 / Float(channels).squareRoot()
+            }
+
+            func readSample(_ base: UnsafeRawPointer, byteOffset: Int, strideBytes: Int) -> Float {
+                if isFloat {
+                    if bitsPerChannel == 32 && strideBytes >= 4 {
+                        var bits = base.loadUnaligned(fromByteOffset: byteOffset, as: UInt32.self)
+                        if isBigEndian { bits = UInt32(bigEndian: bits) }
+                        let v = Float(bitPattern: bits)
+                        return v.isFinite ? v : 0
+                    } else if bitsPerChannel == 64 && strideBytes >= 8 {
+                        var bits = base.loadUnaligned(fromByteOffset: byteOffset, as: UInt64.self)
+                        if isBigEndian { bits = UInt64(bigEndian: bits) }
+                        let v = Double(bitPattern: bits)
+                        return v.isFinite ? Float(v) : 0
+                    }
+                    return 0
+                }
+                if isSignedInt {
+                    if bitsPerChannel == 16 && strideBytes >= 2 {
+                        var raw = base.loadUnaligned(fromByteOffset: byteOffset, as: Int16.self)
+                        if isBigEndian { raw = Int16(bigEndian: raw) }
+                        return Float(raw) / 32768.0
+                    } else if bitsPerChannel == 32 && strideBytes >= 4 {
+                        var raw = base.loadUnaligned(fromByteOffset: byteOffset, as: Int32.self)
+                        if isBigEndian { raw = Int32(bigEndian: raw) }
+                        return Float(Double(raw) / 2147483648.0)
+                    } else if bitsPerChannel == 24 && strideBytes == 3 {
+                        let b0 = Int32(base.load(fromByteOffset: byteOffset, as: UInt8.self))
+                        let b1 = Int32(base.load(fromByteOffset: byteOffset + 1, as: UInt8.self))
+                        let b2 = Int32(base.load(fromByteOffset: byteOffset + 2, as: UInt8.self))
+                        let unsigned24 = isBigEndian
+                            ? ((b0 << 16) | (b1 << 8) | b2)
+                            : ((b2 << 16) | (b1 << 8) | b0)
+                        let signed24 = (unsigned24 & 0x800000) != 0 ? (unsigned24 | ~0xFFFFFF) : unsigned24
+                        return Float(signed24) / 8388608.0
+                    } else if bitsPerChannel == 24 && strideBytes >= 4 {
+                        var raw = base.loadUnaligned(fromByteOffset: byteOffset, as: Int32.self)
+                        if isBigEndian { raw = Int32(bigEndian: raw) }
+                        let shifted = isAlignedHigh ? (raw >> 8) : ((raw << 8) >> 8)
+                        return Float(shifted) / 8388608.0
+                    }
+                    return 0
+                }
+                if bitsPerChannel == 8 && strideBytes >= 1 {
+                    let u = base.load(fromByteOffset: byteOffset, as: UInt8.self)
+                    return (Float(u) - 128.0) / 128.0
+                }
+                return 0
+            }
+
+            let minBytesPerSample = (bitsPerChannel + 7) / 8
+            let bytesPerFrame = Int(asbd.mBytesPerFrame)
+
+            if isNonInterleaved && bufferCount >= channels {
+                let sampleBytes: Int
+                if bytesPerFrame >= minBytesPerSample {
+                    sampleBytes = (channels > 1 && bytesPerFrame == channels * minBytesPerSample)
+                        ? bytesPerFrame / channels
+                        : bytesPerFrame
+                } else {
+                    sampleBytes = minBytesPerSample
+                }
+                guard sampleBytes >= minBytesPerSample else { return false }
+                let (neededBytes, overflow) = frameCount.multipliedReportingOverflow(by: sampleBytes)
+                guard !overflow else { return false }
+                for ch in 0..<channels {
+                    guard buffers[ch].mData != nil,
+                          Int(buffers[ch].mDataByteSize) >= neededBytes else {
+                        return false
+                    }
+                }
+                for i in 0..<frameCount {
+                    var sum: Float = 0
+                    let offset = i * sampleBytes
+                    for ch in 0..<channels {
+                        sum += readSample(UnsafeRawPointer(buffers[ch].mData!), byteOffset: offset, strideBytes: sampleBytes)
+                    }
+                    dst[i] = max(-1.0, min(1.0, sum * gain))
+                }
+                return true
+            } else {
+                let frameStride = bytesPerFrame > 0 ? bytesPerFrame : channels * minBytesPerSample
+                let sampleBytes = frameStride / channels
+                let (neededBytes, overflow) = frameCount.multipliedReportingOverflow(by: frameStride)
+                guard !overflow, sampleBytes >= minBytesPerSample, frameStride == sampleBytes * channels,
+                      let data = buffers[0].mData,
+                      Int(buffers[0].mDataByteSize) >= neededBytes else {
+                    return false
+                }
+                let base = UnsafeRawPointer(data)
+                for i in 0..<frameCount {
+                    var sum: Float = 0
+                    let frameOffset = i * frameStride
+                    for ch in 0..<channels {
+                        sum += readSample(base, byteOffset: frameOffset + ch * sampleBytes, strideBytes: sampleBytes)
+                    }
+                    dst[i] = max(-1.0, min(1.0, sum * gain))
+                }
+                return true
+            }
+        }
+
+        guard decoded else { return nil }
+        mono.frameLength = AVAudioFrameCount(frameCount)
+        return mono
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard accepting, let mono = Self.extractMonoFloatPCM(from: sampleBuffer) else { return }
+        consumePCM(mono, source: "mic")
     }
 
     private func consumePCM(_ input: AVAudioPCMBuffer, source: String) {
         guard accepting, input.frameLength > 0,
+              input.format.sampleRate.isFinite, input.format.sampleRate >= 8_000, input.format.sampleRate <= 384_000,
               let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false) else {
             return
         }
-        if converters[source]?.inputFormat != input.format {
-            converters[source] = AVAudioConverter(from: input.format, to: target)
+        let output: AVAudioPCMBuffer
+        if input.format == target {
+            output = input
+        } else {
+            if converters[source]?.inputFormat != input.format {
+                converters[source] = AVAudioConverter(from: input.format, to: target)
+            }
+            guard let converter = converters[source],
+                  let converted = AVAudioPCMBuffer(
+                      pcmFormat: target,
+                      frameCapacity: AVAudioFrameCount(Double(input.frameLength) * 16_000 / input.format.sampleRate + 64)
+                  ) else {
+                return
+            }
+            var supplied = false
+            var conversionError: NSError?
+            converter.convert(to: converted, error: &conversionError) { _, status in
+                if supplied { status.pointee = .noDataNow; return nil }
+                supplied = true; status.pointee = .haveData; return input
+            }
+            guard conversionError == nil, converted.frameLength > 0 else {
+                return
+            }
+            output = converted
         }
-        guard let converter = converters[source],
-              let output = AVAudioPCMBuffer(
-                  pcmFormat: target,
-                  frameCapacity: AVAudioFrameCount(Double(input.frameLength) * 16_000 / input.format.sampleRate + 64)
-              ) else {
-            return
-        }
-        var supplied = false
-        var conversionError: NSError?
-        converter.convert(to: output, error: &conversionError) { _, status in
-            if supplied { status.pointee = .noDataNow; return nil }
-            supplied = true; status.pointee = .haveData; return input
-        }
-        guard conversionError == nil, output.frameLength > 0, let samples = output.floatChannelData?[0] else {
+        guard output.frameLength > 0, let samples = output.floatChannelData?[0] else {
             return
         }
 

@@ -1,4 +1,6 @@
 import AppKit
+import AVFoundation
+import CoreMedia
 import Foundation
 
 @main
@@ -694,6 +696,277 @@ struct MeetingTests {
         for sym in ["arrow.triangle.merge", "waveform.slash", "clock.arrow.circlepath"] {
             check(NSImage(systemSymbolName: sym, accessibilityDescription: nil) != nil, "SF Symbol '\(sym)' exists on macOS")
         }
+
+        // 16. MeetingCapture CMSampleBuffer regression tests (WeChat voice call SIGSEGV on layoutless >2ch input)
+        func makeAudioSampleBuffer(
+            asbd: AudioStreamBasicDescription,
+            frameCount: Int,
+            rawBytes: Data
+        ) -> CMSampleBuffer {
+            var localASBD = asbd
+            var desc: CMAudioFormatDescription?
+            let fmtStatus = CMAudioFormatDescriptionCreate(
+                allocator: kCFAllocatorDefault,
+                asbd: &localASBD,
+                layoutSize: 0,
+                layout: nil,
+                magicCookieSize: 0,
+                magicCookie: nil,
+                extensions: nil,
+                formatDescriptionOut: &desc
+            )
+            guard fmtStatus == noErr, let formatDesc = desc else {
+                fatalError("Failed to create CMAudioFormatDescription: \(fmtStatus)")
+            }
+            if frameCount == 0 {
+                var timing = CMSampleTimingInfo(
+                    duration: .invalid,
+                    presentationTimeStamp: CMTime(value: 0, timescale: CMTimeScale(max(1, Int(asbd.mSampleRate)))),
+                    decodeTimeStamp: .invalid
+                )
+                var markerBuf: CMSampleBuffer?
+                let sbStatus = CMSampleBufferCreateReady(
+                    allocator: kCFAllocatorDefault,
+                    dataBuffer: nil,
+                    formatDescription: formatDesc,
+                    sampleCount: 0,
+                    sampleTimingEntryCount: 1,
+                    sampleTimingArray: &timing,
+                    sampleSizeEntryCount: 0,
+                    sampleSizeArray: nil,
+                    sampleBufferOut: &markerBuf
+                )
+                guard sbStatus == noErr, let sbuf = markerBuf else {
+                    fatalError("Failed to create 0-frame CMSampleBuffer: \(sbStatus)")
+                }
+                return sbuf
+            }
+            var block: CMBlockBuffer?
+            let blockStatus = CMBlockBufferCreateWithMemoryBlock(
+                allocator: kCFAllocatorDefault,
+                memoryBlock: nil,
+                blockLength: rawBytes.count,
+                blockAllocator: kCFAllocatorDefault,
+                customBlockSource: nil,
+                offsetToData: 0,
+                dataLength: rawBytes.count,
+                flags: kCMBlockBufferAssureMemoryNowFlag,
+                blockBufferOut: &block
+            )
+            guard blockStatus == kCMBlockBufferNoErr, let dataBlock = block else {
+                fatalError("Failed to create CMBlockBuffer: \(blockStatus)")
+            }
+            if !rawBytes.isEmpty {
+                rawBytes.withUnsafeBytes { raw in
+                    _ = CMBlockBufferReplaceDataBytes(
+                        with: raw.baseAddress!,
+                        blockBuffer: dataBlock,
+                        offsetIntoDestination: 0,
+                        dataLength: rawBytes.count
+                    )
+                }
+            }
+            var sampleBuffer: CMSampleBuffer?
+            let sbStatus = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+                allocator: kCFAllocatorDefault,
+                dataBuffer: dataBlock,
+                formatDescription: formatDesc,
+                sampleCount: frameCount,
+                presentationTimeStamp: CMTime(value: 0, timescale: CMTimeScale(max(1, Int(asbd.mSampleRate)))),
+                packetDescriptions: nil,
+                sampleBufferOut: &sampleBuffer
+            )
+            guard sbStatus == noErr, let sbuf = sampleBuffer else {
+                fatalError("Failed to create CMSampleBuffer: \(sbStatus)")
+            }
+            return sbuf
+        }
+
+        // 6-channel 44.1 kHz Float32 layoutless CMSampleBuffer (exact BoomAudio native format that triggered SIGSEGV)
+        let boomFrames = 512
+        let boomASBD = AudioStreamBasicDescription(
+            mSampleRate: 44_100,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 24,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 24,
+            mChannelsPerFrame: 6,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        var boomFloats = [Float](repeating: 0, count: boomFrames * 6)
+        for f in 0..<boomFrames {
+            let tone = Float(sin(2.0 * .pi * 440.0 * Double(f) / 44_100.0) * 0.6)
+            boomFloats[f * 6 + 0] = tone
+            boomFloats[f * 6 + 1] = tone
+        }
+        let boomData = boomFloats.withUnsafeBufferPointer { Data(buffer: $0) }
+        let boomSampleBuffer = makeAudioSampleBuffer(asbd: boomASBD, frameCount: boomFrames, rawBytes: boomData)
+
+        let captureTempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("deskside-capture-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: captureTempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: captureTempDir) }
+
+        let capture = MeetingCapture()
+        capture.prepareForTesting(directory: captureTempDir, chunkSamples: 160)
+        var capturedPCMs: [(source: String, sampleRate: Double, channels: AVAudioChannelCount, peak: Float)] = []
+        var capturedChunks: [MeetingAudioChunk] = []
+        capture.onPCMBuffer = { src, buf in
+            let len = Int(buf.frameLength)
+            var peak: Float = 0
+            if let ch0 = buf.floatChannelData?[0] {
+                for i in 0..<len { peak = max(peak, abs(ch0[i])) }
+            }
+            capturedPCMs.append((src, buf.format.sampleRate, buf.format.channelCount, peak))
+        }
+        capture.onChunk = { chunk in
+            capturedChunks.append(chunk)
+        }
+        let audioOut = AVCaptureAudioDataOutput()
+        let audioConn = AVCaptureConnection(inputPorts: [], output: audioOut)
+        capture.captureOutput(audioOut, didOutput: boomSampleBuffer, from: audioConn)
+
+        check(
+            capturedPCMs.count == 1
+                && capturedPCMs[0].source == "mic"
+                && capturedPCMs[0].sampleRate == 16_000
+                && capturedPCMs[0].channels == 1
+                && capturedPCMs[0].peak > 0.1,
+            "6-channel layoutless CMSampleBuffer downmixes and resamples to non-silent 16 kHz mono without crashing"
+        )
+        check(
+            capturedChunks.count == 1
+                && capturedChunks[0].source == "mic"
+                && capturedChunks[0].file.hasPrefix("mic-")
+                && FileManager.default.fileExists(atPath: captureTempDir.appendingPathComponent(capturedChunks[0].file).path),
+            "6-channel layoutless mic audio persists non-empty 16 kHz WAV chunk"
+        )
+
+        // 2-channel 16 kHz Int16 interleaved with right-channel-only signal (e.g. Audio-HID / right-input interface)
+        let int16Frames = 160
+        let int16ASBD = AudioStreamBasicDescription(
+            mSampleRate: 16_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 4,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 16,
+            mReserved: 0
+        )
+        var int16Samples = [Int16](repeating: 0, count: int16Frames * 2)
+        for f in 0..<int16Frames {
+            int16Samples[f * 2 + 0] = 0
+            int16Samples[f * 2 + 1] = Int16(24_000)
+        }
+        let int16Data = int16Samples.withUnsafeBufferPointer { Data(buffer: $0) }
+        let int16Buf = makeAudioSampleBuffer(asbd: int16ASBD, frameCount: int16Frames, rawBytes: int16Data)
+        let decodedInt16 = MeetingCapture.extractMonoFloatPCM(from: int16Buf)
+        let int16Peak = decodedInt16.flatMap { buf -> Float? in
+            guard let ptr = buf.floatChannelData?[0] else { return nil }
+            return (0..<Int(buf.frameLength)).map { abs(ptr[$0]) }.max()
+        } ?? 0
+        check(
+            decodedInt16?.format.sampleRate == 16_000
+                && decodedInt16?.format.channelCount == 1
+                && int16Peak > 0.2,
+            "2-channel interleaved Int16 preserves right-channel-only speech instead of dropping channel 1"
+        )
+
+        // 2-channel 48 kHz Float32 non-interleaved (planar) downmix
+        let planarFrames = 240
+        let planarASBD = AudioStreamBasicDescription(
+            mSampleRate: 48_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
+            mBytesPerPacket: 4,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        var planarFloats = [Float](repeating: 0, count: planarFrames * 2)
+        for f in 0..<planarFrames {
+            planarFloats[f] = 0.2
+            planarFloats[planarFrames + f] = 0.6
+        }
+        let planarData = planarFloats.withUnsafeBufferPointer { Data(buffer: $0) }
+        let planarBuf = makeAudioSampleBuffer(asbd: planarASBD, frameCount: planarFrames, rawBytes: planarData)
+        let decodedPlanar = MeetingCapture.extractMonoFloatPCM(from: planarBuf)
+        let planarSample0 = decodedPlanar?.floatChannelData?[0][0] ?? 0
+        check(
+            decodedPlanar?.format.sampleRate == 48_000
+                && decodedPlanar?.frameLength == AVAudioFrameCount(planarFrames)
+                && abs(planarSample0 - 0.4) < 0.001,
+            "2-channel non-interleaved Float32 planar audio mixes cleanly to 48 kHz mono"
+        )
+
+        // 1-channel 44.1 kHz Float32 (BuiltInMicrophoneDevice) preserves unity gain
+        let monoFrames = 128
+        let monoASBD = AudioStreamBasicDescription(
+            mSampleRate: 44_100,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 4,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: 1,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        let monoFloats = [Float](repeating: -0.75, count: monoFrames)
+        let monoData = monoFloats.withUnsafeBufferPointer { Data(buffer: $0) }
+        let monoBuf = makeAudioSampleBuffer(asbd: monoASBD, frameCount: monoFrames, rawBytes: monoData)
+        let decodedMono = MeetingCapture.extractMonoFloatPCM(from: monoBuf)
+        let monoSample0 = decodedMono?.floatChannelData?[0][0] ?? 0
+        check(
+            decodedMono?.format.sampleRate == 44_100
+                && decodedMono?.frameLength == AVAudioFrameCount(monoFrames)
+                && abs(monoSample0 - (-0.75)) < 0.001,
+            "1-channel 44.1 kHz Float32 preserves unity amplitude"
+        )
+
+        // 24-bit packed signed integer (3 bytes/sample, 48 kHz)
+        let int24Frames = 4
+        let int24ASBD = AudioStreamBasicDescription(
+            mSampleRate: 48_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 3,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 3,
+            mChannelsPerFrame: 1,
+            mBitsPerChannel: 24,
+            mReserved: 0
+        )
+        // Little-endian 24-bit signed: +4194304 (0x400000 => +0.5), -4194304 (0xC00000 => -0.5), 0, 0
+        let int24Bytes = Data([0x00, 0x00, 0x40, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+        let int24Buf = makeAudioSampleBuffer(asbd: int24ASBD, frameCount: int24Frames, rawBytes: int24Bytes)
+        let decodedInt24 = MeetingCapture.extractMonoFloatPCM(from: int24Buf)
+        let int24S0 = decodedInt24?.floatChannelData?[0][0] ?? 0
+        let int24S1 = decodedInt24?.floatChannelData?[0][1] ?? 0
+        check(
+            decodedInt24?.frameLength == AVAudioFrameCount(int24Frames)
+                && abs(int24S0 - 0.5) < 0.001
+                && abs(int24S1 - (-0.5)) < 0.001,
+            "24-bit packed signed integer PCM decodes positive and negative samples accurately"
+        )
+
+        // Truncated / 0-frame malformed buffers return nil safely without out-of-bounds access
+        let truncatedBuf = makeAudioSampleBuffer(asbd: boomASBD, frameCount: boomFrames, rawBytes: Data(count: 16))
+        check(
+            MeetingCapture.extractMonoFloatPCM(from: truncatedBuf) == nil,
+            "Truncated CMSampleBuffer payload returns nil safely without crashing"
+        )
+        let zeroFrameBuf = makeAudioSampleBuffer(asbd: monoASBD, frameCount: 0, rawBytes: Data())
+        check(
+            MeetingCapture.extractMonoFloatPCM(from: zeroFrameBuf) == nil,
+            "Zero-frame marker CMSampleBuffer returns nil safely without crashing"
+        )
 
         print("Meeting tests: \(checks) passed")
     }
